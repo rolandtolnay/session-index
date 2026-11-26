@@ -22,6 +22,7 @@ import project_groups
 import tool_log
 import transcript
 from evidence_find import find_candidates
+import manage_artifacts
 import manage_tui
 from manage_tui import SessionManager, clipped, plain, wrapped
 
@@ -249,9 +250,11 @@ def test_resume_command_reopens_each_harness_from_its_recorded_directory(monkeyp
     assert manage_tui.resume_command({"source_path": str(log), **session}) == command
 
 
-def test_preview_shows_the_whole_resume_command_and_y_copies_it(store, monkeypatch, tmp_path):
+def test_reader_resumes_by_copy_or_ghostty_tab_and_the_preview_leaves_it_out(store, monkeypatch, tmp_path):
     conn, _ = store
     monkeypatch.setenv("HOME", "/Users/me")
+    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    monkeypatch.setattr(manage_artifacts.sys, "platform", "darwin")
     log = tmp_path / "raw.jsonl"
     log.write_text("{}")
     cwd = "/Users/me/Documents/Development/dashboard-web-feature-syn-975-staff-console-sidebar-shell"
@@ -260,40 +263,46 @@ def test_preview_shows_the_whole_resume_command_and_y_copies_it(store, monkeypat
     seed(store, "legacy", source="pi", source_path=str(log), started_at="2020-01-01T00:00:00+00:00")
     seed(store, "gone", source="claude", source_path=str(tmp_path / "deleted.jsonl"),
          started_at="2019-01-01T00:00:00+00:00")
-    copied = []
+    copied, tabs = [], []
     monkeypatch.setattr(manage_tui, "copy_text", copied.append)
+    monkeypatch.setattr(manage_tui, "run_in_ghostty_tab", tabs.append)
     ui = SessionManager(conn, cli._delete_managed_session)
     ui.styles = dict.fromkeys(manage_tui.STYLE_ROLES, 0)
 
     def preview():
         screen = type("Screen", (), {"rows": [], "getmaxyx": lambda self: (40, 60),
                                      "addstr": lambda self, y, x, text, style: self.rows.append(text)})()
-        ui.draw_preview(screen, 0, 0, 40, 40)  # A pane narrower than the path wraps it, never clips it.
+        ui.draw_preview(screen, 0, 0, 40, 40)
         return "".join(screen.rows).replace(" ", "")
 
     command = manage_tui.resume_command(ui.session)
-    assert command.startswith("cd ~/Documents/") and command.replace(" ", "") in preview()
-    assert ("y", "copy resume") in ui.session_actions()
+    assert command.startswith("cd ~/Documents/") and "--resume" not in preview()
     ui.handle_key("y")
     assert copied == [command] and ui.status == "Copied resume command."
-    ui.handle_key("\n")  # The reader resumes too, so a session can be confirmed before resuming it.
-    assert ("y", "copy resume") in [key[:2] for key in reader_hints(ui)]
+    ui.handle_key("\n")
+    keys = [key[:2] for key in reader_hints(ui)]
+    assert ("y", "copy resume") in keys and "t" not in dict(keys)  # Outside Ghostty there is no tab to open.
+    ui.handle_key("t")
     ui.handle_key("y")
+    assert copied == [command, command] and tabs == []
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    assert ("t", "resume in tab") in [key[:2] for key in reader_hints(ui)]
+    ui.handle_key("t")
+    assert tabs == [command] and ui.status == "Resumed in a new Ghostty tab."
     ui.handle_key("\x1b")
-    assert copied == [command, command]
 
     ui.handle_key("j")  # Older sessions without a recorded directory resume from wherever it is run.
     ui.handle_key("y")
-    assert copied == [command, command, "pi --session legacy"]
+    assert copied[-1] == "pi --session legacy"
 
-    ui.handle_key("j")  # With the raw log gone, the preview points to the transcript instead.
-    assert "Can'tresume:Claudenolongerhasthissession.Pressentertoreadthetranscript." in preview()
+    ui.handle_key("j")  # With the raw log gone there is nothing to resume, here or in the reader.
+    assert "resume" not in preview().casefold()
     assert "y" not in dict(action[:2] for action in ui.session_actions())
-    ui.handle_key("y")
     ui.handle_key("\n")
-    assert "y" not in dict(key[:2] for key in reader_hints(ui))
+    assert not {"y", "t"} & set(dict(key[:2] for key in reader_hints(ui)))
     ui.handle_key("y")
-    assert len(copied) == 3
+    ui.handle_key("t")
+    assert len(copied) == 3 and tabs == [command]
 
 
 def reader_hints(ui):

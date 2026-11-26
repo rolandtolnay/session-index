@@ -61,3 +61,16 @@ def test_copy_unsupported_platform_never_launches_clipboard(monkeypatch):
     with pytest.raises(OSError, match="macOS"):
         copy_transcript_path("/tmp/chat.md")
     run.assert_not_called()
+
+
+def test_ghostty_tab_receives_the_shell_line_as_an_argument_not_script_source(monkeypatch):
+    command = "cd ~/'a b;rm -rf x' && claude --resume \"$(echo unsafe)\""
+    run = Mock(return_value=subprocess.CompletedProcess(["osascript"], 0))
+    monkeypatch.setattr(manage_artifacts.subprocess, "run", run)
+    manage_artifacts.run_in_ghostty_tab(command)
+    args, kwargs = run.call_args
+    assert args == (["osascript", "-e", manage_artifacts.GHOSTTY_TAB_SCRIPT, command],)
+    assert command not in manage_artifacts.GHOSTTY_TAB_SCRIPT and not kwargs.get("shell")
+    run.return_value = subprocess.CompletedProcess(["osascript"], 1)
+    with pytest.raises(OSError, match="Ghostty"):
+        manage_artifacts.run_in_ghostty_tab(command)

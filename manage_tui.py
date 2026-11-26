@@ -15,7 +15,8 @@ import sqlite3
 import textwrap
 
 from db import project_options, set_hidden_from_recents
-from manage_artifacts import copy_text, copy_transcript_path, estimated_tokens, read_transcript
+from manage_artifacts import (copy_text, copy_transcript_path, estimated_tokens, in_ghostty, read_transcript,
+                              run_in_ghostty_tab)
 from manage_query import ManageFilters, query_manage_sessions
 from manage_transcript import BAND_BAR, ROLE_DIVIDER, cells, clipped, render_transcript
 from project_groups import load_project_groups
@@ -82,6 +83,7 @@ HELP_LINES = [
     ("home end", "Jump to the start / end; g G too"),
     ("c", "Copy the transcript's absolute path"),
     ("y", "Copy the command that resumes the session"),
+    ("t", "Resume the session in a new Ghostty tab"),
     ("s", "Pick one of the session's Side Chats"),
     ("a", "Pick one of the session's Subagent Runs"),
     ("esc q", "Back: Side Chat or run, transcript, list"),
@@ -192,9 +194,9 @@ def message_count(value: int | None) -> str:
     return "?" if value is None else f"{value:,}"
 
 
-def wrapped(text: str, width: int, *, hyphens: bool = True) -> list[str]:
+def wrapped(text: str, width: int) -> list[str]:
     lines = []
-    for line in textwrap.wrap(text, max(1, width), break_on_hyphens=hyphens):
+    for line in textwrap.wrap(text, max(1, width)):
         while line:
             part = clipped(line, width)
             if not part:
@@ -214,9 +216,9 @@ def chunked(text: str, width: int) -> list[str]:
     return lines
 
 
-def clamped(text: str, width: int, count: int, *, hyphens: bool = True) -> list[str]:
+def clamped(text: str, width: int, count: int) -> list[str]:
     """At most count wrapped lines, the last ellipsized when text runs over."""
-    lines = wrapped(text, width, hyphens=hyphens)
+    lines = wrapped(text, width)
     if len(lines) > count:
         lines = lines[:count - 1] + [ellipsized(" ".join(lines[count - 1:]), width)]
     return lines
@@ -736,6 +738,12 @@ class SessionManager:
                 self.message(str(error) or "Could not copy the transcript path.", error=True)
         elif key == "y" and not reader.child:  # Side Chats and Subagent Runs resume with their session.
             self.copy_resume_command(reader.session)
+        elif key == "t" and not reader.child and in_ghostty() and (command := resume_command(reader.session)):
+            try:
+                run_in_ghostty_tab(command)
+                self.message("Resumed in a new Ghostty tab.")
+            except OSError as error:
+                self.message(str(error) or "Could not open a Ghostty tab.", error=True)
         elif kind := next((name for name, (child_key, *_) in CHILD_PANELS.items()
                            if key == child_key and self.children(name)), None):
             self.open_panel(kind)
@@ -957,14 +965,6 @@ class SessionManager:
         fixed.append((meta, self.styles["muted"]))
         if session["hidden_from_recents"]:
             fixed.append(("Hidden from recents · still searchable", self.styles["state"]))
-        # Shown whole when the pane allows, since y copies it whole; a short pane ellipsizes it
-        # to keep body rows. IDs and paths break only when wider than the pane.
-        command = resume_command(session)
-        if not command and session.get("source") in RESUME_COMMANDS:
-            command = f"Can't resume: {provider} no longer has this session. Press enter to read the transcript."
-        if command:
-            room = max(1, height - len(fixed) - 5)  # Gap, hint row, three body rows.
-            fixed += [(line, self.styles["muted"]) for line in clamped(command, width, room, hyphens=False)]
         for i, (line, style) in enumerate(fixed):
             self.put(screen, y + i, x, line, style, width)
         if compact:
@@ -1099,6 +1099,8 @@ class SessionManager:
         keys.append(("c", "copy path"))
         if not child and resume_command(session):
             keys.append(("y", "copy resume"))
+            if in_ghostty():
+                keys.append(("t", "resume in tab"))
         children = [(key, f"{count} {noun}{'s' if count > 1 else ''}")
                     for kind, (key, _, noun) in CHILD_PANELS.items() if (count := len(self.children(kind)))]
         keys += children + [("esc", "back")]
@@ -1108,7 +1110,7 @@ class SessionManager:
         if hints_width(keys) > width:
             keys[0] = ("c", "copy")
         if hints_width(keys) > width:
-            keys = [key for key in keys if key[0] != "y"]
+            keys = [key for key in keys if key[0] not in ("y", "t")]
         self.draw_keys(screen, height - 2, 2, keys, width)
 
     def draw_transcript(self, screen, y, height, width):

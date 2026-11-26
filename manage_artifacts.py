@@ -1,5 +1,6 @@
-"""Read-only artifact access and the Session Manager's macOS clipboard actions."""
+"""Read-only artifact access and the Session Manager's macOS clipboard and Ghostty actions."""
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -49,3 +50,32 @@ def copy_text(text: str) -> None:
         raise OSError("Clipboard copy timed out. Try again.") from error
     if result.returncode:
         raise OSError("Clipboard copy failed. Check that the macOS clipboard is available.")
+
+
+# The shell line arrives as an argument, so it is typed into the new tab as data
+# rather than spliced into AppleScript source.
+GHOSTTY_TAB_SCRIPT = """on run argv
+    tell application "Ghostty"
+        set config to new surface configuration
+        set initial input of config to (item 1 of argv) & linefeed
+        new tab in front window with configuration config
+    end tell
+end run"""
+
+
+def in_ghostty() -> bool:
+    """Whether this terminal is a Ghostty window on macOS, which can open a sibling tab."""
+    return sys.platform == "darwin" and os.environ.get("TERM_PROGRAM") == "ghostty"
+
+
+def run_in_ghostty_tab(command: str) -> None:
+    """Type a shell line into a new tab of the front Ghostty window, whose shell stays open after it."""
+    try:
+        result = subprocess.run(["osascript", "-e", GHOSTTY_TAB_SCRIPT, command],
+                                capture_output=True, timeout=30)  # Room for macOS's first Automation prompt.
+    except FileNotFoundError as error:
+        raise OSError("Ghostty tabs need osascript, which was not found.") from error
+    except subprocess.TimeoutExpired as error:
+        raise OSError("Ghostty did not answer. Try again.") from error
+    if result.returncode:
+        raise OSError("Could not open a Ghostty tab. Allow automation of Ghostty in System Settings › Privacy.")
