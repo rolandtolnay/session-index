@@ -21,6 +21,14 @@ def read_transcript(path: str) -> str:
     return "".join(char for char in text if char.isprintable() or char in "\n\t")
 
 
+def estimated_tokens(path: str | None) -> int | None:
+    """Pi's chars/4 token estimate, from the file size so a preview costs one stat."""
+    try:
+        return -(-_absolute_path(path or "").stat().st_size // 4)
+    except (OSError, ValueError):
+        return None
+
+
 def copy_transcript_path(path: str) -> None:
     """Copy the recorded absolute path verbatim; never invoke a shell."""
     _absolute_path(path)

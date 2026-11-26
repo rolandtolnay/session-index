@@ -255,3 +255,38 @@ def test_subagent_runs_open_from_the_transcript_and_return_to_it(browser):
     ui.handle_key("\x1b")
     ui.handle_key("\x1b")
     assert ui.reader.child is None and ui.reader.scroll == scroll
+
+
+@pytest.mark.parametrize("size, label", [(0, "~0 tokens"), (3_996, "~999 tokens"), (6_000, "~2k tokens"),
+                                         (3_998_000, "~1000k tokens"), (5_000_000, "~1.3m tokens")])
+def test_token_estimates_read_as_pi_writes_them(tmp_path, size, label):
+    path = tmp_path / "transcript.md"
+    path.write_bytes(b"x" * size)
+    assert manage_tui.token_label(str(path)) == label
+
+
+def test_transcript_size_shows_in_the_preview_pickers_and_readers_but_never_for_a_missing_file(browser):
+    ui, screen = browser, Screen(150, 34)
+    sizes = {path: manage_tui.token_label(path) for path in
+             (ui.session["transcript_path"], ui.session["side_chats"][0]["transcript_path"],
+              ui.session["subagent_runs"][0]["transcript_path"])}
+    assert all(label.endswith(" tokens") for label in sizes.values())
+    session, side_chat, run = sizes.values()
+    ui.draw(screen)
+    assert f"parent · {session}" in screen.text()  # Closes the preview's date · provider · ID line.
+    ui.handle_key("\n")
+    ui.draw(screen)
+    assert f"fixture · Unknown date · Claude · {session}" in screen.text()
+    for key, size, lead in (("s", side_chat, ""), ("a", run, "code-reviewer · ")):
+        ui.handle_key(key)
+        ui.draw(screen)  # The picker gives each child's size before it is opened.
+        assert any(line.rstrip().endswith(size) for line in screen.text().splitlines() if "›" in line)
+        ui.handle_key("\n")
+        ui.draw(screen)
+        assert any(line.startswith(lead) and line.endswith(size) for line in screen.text().splitlines()[1:4])
+        ui.handle_key("\x1b")
+    ui.handle_key("\x1b")
+    ui.filters = replace(ui.filters, project="other")
+    ui.reset_position()
+    ui.draw(screen)
+    assert " tokens" not in screen.text()

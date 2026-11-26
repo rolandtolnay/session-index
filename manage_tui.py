@@ -15,7 +15,7 @@ import sqlite3
 import textwrap
 
 from db import project_options, set_hidden_from_recents
-from manage_artifacts import copy_text, copy_transcript_path, read_transcript
+from manage_artifacts import copy_text, copy_transcript_path, estimated_tokens, read_transcript
 from manage_query import ManageFilters, query_manage_sessions
 from manage_transcript import BAND_BAR, ROLE_DIVIDER, cells, clipped, render_transcript
 from project_groups import load_project_groups
@@ -267,6 +267,18 @@ def feature_branch(session: dict) -> str:
     return "" if branch in ("", "main", "master", "HEAD") else branch
 
 
+def token_label(path: str | None) -> str:
+    """A transcript's size as Pi writes token estimates (`~42k tokens`); empty when unreadable."""
+    tokens = estimated_tokens(path)
+    if tokens is None:
+        return ""
+    if tokens < 1000:
+        return f"~{tokens} tokens"
+    if tokens < 1_000_000:
+        return f"~{(tokens + 500) // 1000}k tokens"  # Halves round up, as in Pi's Math.round and toFixed.
+    return f"~{(tokens + 50_000) // 100_000 / 10:.1f}m tokens"
+
+
 def display_date(value: str | None) -> str:
     try:
         date = datetime.fromisoformat(value or "").astimezone()
@@ -363,7 +375,7 @@ class SessionManager:
         """Keys acting on the selected session; add new per-session actions here."""
         if self.session is None:
             return []
-        return [("enter", "open", self.styles["accent"])] + (
+        return [("enter", "open")] + (
             [("y", "copy resume")] if resume_command(self.session) else []) + [
                 ("h", "unhide" if self.session["hidden_from_recents"] else "hide"), ("d", "delete")]
 
@@ -743,7 +755,7 @@ class SessionManager:
         """Semantic roles; draw code names a role, never a raw color or attribute.
 
         strong: primary content    muted: secondary metadata, captions, defaults, hint actions
-        dim: hint keys             accent: view state, focus, and the next action
+        dim: hint keys             accent: view state and focus
         border: rules and frames
         selected: the focused row (selected_muted / selected_accent inside it)
         state: non-default session state (hidden)    danger: destructive or failed
@@ -826,8 +838,7 @@ class SessionManager:
     def draw_keys(self, screen, y, x, keys, width):
         """Pi's key-hint format: lowercase dim key, muted action, muted " · " between hints.
 
-        An optional third item replaces the key's role: accent for the one next
-        action in the row, danger for a destructive one.
+        An optional third item replaces the key's role: danger for a destructive one.
         """
         spans = []
         for item in keys:
@@ -879,7 +890,7 @@ class SessionManager:
         self.pane_heading(screen, y, x, width, "SESSIONS", self.position_label())
         if not self.total:
             self.put(screen, y + 2, x, "No matching sessions.", self.styles["strong"], width)
-            self.draw_keys(screen, y + 4, x, [("/", "edit search", self.styles["accent"]), ("f", "filters"), ("c", "reset")], width)
+            self.draw_keys(screen, y + 4, x, [("/", "edit search"), ("f", "filters"), ("c", "reset")], width)
             return
         row_height = 3 if height >= 20 else 2
         capacity = max(1, (height - 2) // row_height)
@@ -937,8 +948,13 @@ class SessionManager:
         branch = f" · {feature_branch(session)}" if feature_branch(session) else ""
         if not compact:
             fixed.append((plain(self.project_label(session)) + branch, self.styles["muted"]))
-        fixed.append((f"{display_date(session.get('started_at'))} · {provider} · {session['session_id']}"
-                      + (branch if compact else ""), self.styles["muted"]))
+        meta = f"{display_date(session.get('started_at'))} · {provider} · {session['session_id']}" + (branch if compact else "")
+        # The transcript size closes the line only when it fits whole, beside the compact Substance Band.
+        tokens = token_label(session.get("transcript_path"))
+        band = substance_label(session) if compact else ""
+        if tokens and cells(f"{meta} · {tokens}") + (cells(band) + 2 if band else 0) <= width:
+            meta += f" · {tokens}"
+        fixed.append((meta, self.styles["muted"]))
         if session["hidden_from_recents"]:
             fixed.append(("Hidden from recents · still searchable", self.styles["state"]))
         # Shown whole when the pane allows, since y copies it whole; a short pane ellipsizes it
@@ -1045,14 +1061,23 @@ class SessionManager:
         self.draw_brand(screen, CHILD_PANELS[reader.kind][2] if child else "transcript")
         if not child:  # Children are never assessed; the band describes the session.
             self.put_right(screen, 1, 2, width, substance_label(session), cells("SESSION INDEX · transcript"))
+        tokens = token_label(reader.path)  # Closes the metadata line when it fits whole.
         if reader.kind == "subagent_runs":  # The task opens the transcript, so the agent names the run.
-            identity = [[(plain(child["agent"]), strong), (" · " + display_date(child.get("started_at")), muted)]]
-        elif child:
+            agent, meta = plain(child["agent"]), " · " + display_date(child.get("started_at"))
+            if tokens and cells(f"{agent}{meta} · {tokens}") <= width:
+                meta += f" · {tokens}"
+            identity = [[(agent, strong), (meta, muted)]]
+        elif child:  # A Side Chat has no metadata line, so its size is one.
             identity = [[(line, strong)] for line in clamped(plain(child["headline"]), width, 2)]
+            if tokens:
+                identity.append([(tokens, muted)])
         else:
             provider = PROVIDER_LABELS.get(session.get("source"), "Unknown provider")
             identity = [[(line, strong)] for line in clamped(parent, width, 2)]
-            identity.append([(f"{plain(self.project_label(session))} · {display_date(session.get('started_at'))} · {provider}", muted)])
+            meta = f"{plain(self.project_label(session))} · {display_date(session.get('started_at'))} · {provider}"
+            if tokens and cells(f"{meta} · {tokens}") <= width:
+                meta += f" · {tokens}"
+            identity.append([(meta, muted)])
         if child:
             identity.append([(ellipsized("From session: " + parent, width), muted)])
         path = chunked(reader.path, width)
@@ -1076,8 +1101,6 @@ class SessionManager:
             keys.append(("y", "copy resume"))
         children = [(key, f"{count} {noun}{'s' if count > 1 else ''}")
                     for kind, (key, _, noun) in CHILD_PANELS.items() if (count := len(self.children(kind)))]
-        if children:  # The first kind of child is the next action.
-            children[0] += (self.styles["accent"],)
         keys += children + [("esc", "back")]
         # Narrow terminals drop the self-evident scroll hint, shorten copy, then leave resume to help.
         while hints_width(keys) > width and keys[0][0] != "c":
@@ -1172,8 +1195,7 @@ class SessionManager:
         self.rule(screen, top, x, width, self.styles["border"], corners="╭╮")
         self.put(screen, top + 1, left, title, self.styles["strong"], content_width)
         self.rule(screen, bottom, x, width, self.styles["border"], corners="╰╯")
-        accent = self.styles["accent"]
-        hint, secondary_hint = [("enter", "apply", accent), ("esc", "cancel")], []
+        hint, secondary_hint = [("enter", "apply"), ("esc", "cancel")], []
 
         if filtering:
             tab_x = left
@@ -1187,7 +1209,7 @@ class SessionManager:
                 self.put(screen, top + 3, tab_x, tab,
                          self.styles["accent"] if active else self.styles["muted"])
                 tab_x += len(tab) + 2
-            hint = [("tab", "category"), ("↑↓", "choose"), ("enter", "set", accent), ("esc", "cancel")]
+            hint = [("tab", "category"), ("↑↓", "choose"), ("enter", "set"), ("esc", "cancel")]
             secondary_hint = [("shift+tab", "back"), ("ctrl+r", "clear filters")]
 
         if self.panel == "search":
@@ -1198,7 +1220,7 @@ class SessionManager:
             self.put(screen, top + 9, left, "WITHIN", self.styles["muted"], content_width)
             for i, line in enumerate(wrapped(self.scope_label() or "All sessions", content_width)[:3]):
                 self.put(screen, top + 10 + i, left, line, width=content_width)
-            hint = [("enter", "search", accent), ("esc", "cancel"), ("ctrl+u", "clear")]
+            hint = [("enter", "search"), ("esc", "cancel"), ("ctrl+u", "clear")]
         elif self.panel == "range":
             self.put(screen, top + 3, left, "LOCAL START DATES · YYYY-MM-DD", self.styles["muted"], content_width)
             for i, label in enumerate(("FROM", "THROUGH · inclusive")):
@@ -1209,7 +1231,7 @@ class SessionManager:
                 else:
                     self.put(screen, y + 1, left, self.date_inputs[i] or "Any date", width=content_width)
                 self.rule(screen, y + 2, left, content_width, self.styles["border"])
-            hint = [("tab", "field"), ("enter", "next/set", accent), ("esc", "back")]
+            hint = [("tab", "field"), ("enter", "next/set"), ("esc", "back")]
             secondary_hint = [("ctrl+u", "clear field")]
         elif self.panel == "help":
             start_y = top + 3
@@ -1231,7 +1253,7 @@ class SessionManager:
                 parent = plain(parent.get("headline") or parent.get("summary") or "Untitled session")
                 self.put(screen, top + 3, left, ellipsized("From session: " + parent, content_width), self.styles["muted"])
                 caption, caption_y = "", top + 5
-                hint = [("↑↓", "choose"), ("enter", "read", accent), ("esc", "back")]
+                hint = [("↑↓", "choose"), ("enter", "read"), ("esc", "back")]
             elif self.panel == "project":
                 self.put(screen, top + 5, left, "NARROW PROJECTS", self.styles["muted"], content_width)
                 self.draw_input(screen, top + 6, left, self.input, self.cursor, content_width)
@@ -1264,7 +1286,12 @@ class SessionManager:
                 if isinstance(value, tuple) and value[0] == GROUP:  # The kind reads as metadata.
                     spans.append((GROUP_PREFIX, self.styles["selected_muted"] if active else self.styles["muted"]))
                     label = label[len(GROUP_PREFIX):]
-                self.put_spans(screen, y, left, spans + [(plain(label), style)], content_width)
+                # A child's transcript size sits on the right, as the preview gives a session's.
+                size = token_label(self.children(self.panel)[value].get("transcript_path")) if self.panel in CHILD_PANELS else ""
+                room = content_width - (cells(size) + 2 if size else 0)
+                self.put_spans(screen, y, left, spans + [(plain(label), style)], room)
+                if size:
+                    self.put(screen, y, left + room + 2, size, self.styles["selected_muted"] if active else self.styles["muted"])
             if not options:
                 self.put(screen, start_y, left, "No matching projects or groups.", width=content_width)
                 self.draw_keys(screen, start_y + 2, left, [("ctrl+u", "clear the name"), ("esc", "cancel")], content_width)
